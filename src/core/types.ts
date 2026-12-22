@@ -43,6 +43,8 @@ export interface Product {
 
 export interface Label {
   setid: string;
+  version?: string;
+  effectiveTime?: string;
   title: string;
   labeler: string;
   publishedDate: string;

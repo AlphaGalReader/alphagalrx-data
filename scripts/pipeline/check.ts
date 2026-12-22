@@ -3,7 +3,9 @@
 // rules), so it also runs in the public data repository.
 // Usage: npx tsx scripts/pipeline/check.ts
 
-import { existsSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { ProductIndex } from '../../src/core/shard';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DrugCatalog, DrugShard } from '../../src/core/shard';
 import { DIST, readJson } from './common';
@@ -39,8 +41,57 @@ expect(!!heparin && contains(shard(heparin.strengths[0].rxcui), /HEPARIN/, 'acti
 
 expect(!!shard('1870207'), 'EpiPen 0.3 mg missing'); // NDA019430 0.3 ML epinephrine 1 MG/ML Auto-Injector
 
+// Validate all product evidence and collisions before the monthly Pages upload.
+const index = new ProductIndex();
+let revisions = 0;
+let links = 0;
+const included = new Set<string>();
+for (const strength of catalog.drugs.flatMap(d => d.strengths)) {
+  const id = strength.rxcui;
+  if (included.has(id)) throw new Error(`Duplicate strength ${id}`);
+  included.add(id);
+  const row = shard(id);
+  if (!row || row.rxcui !== id || row.builtAt !== catalog.builtAt) {
+    problems.push(`Missing, mismatched or stale record for ${id}`);
+    continue;
+  }
+  index.add(row);
+  const codes = new Set<string>();
+  for (const f of row.formulations) {
+    for (const code of Object.keys(f.codes ?? {})) {
+      codes.add(code);
+      const sources = f.sources?.[code] ?? [];
+      expect(sources.length > 0 && sources.every(s => !!s.setid && typeof s.labeler === 'string'),
+        `Missing label evidence for ${id} / ${code}`);
+      expect(sources.some(s => s.labeler === f.codes?.[code]), `Unattributed labeler for ${id} / ${code}`);
+      expect(sources.every(s => !s.version || /^\d+$/.test(s.version)), `Malformed label version for ${id} / ${code}`);
+      links++;
+      if (sources.some(s => s.version || s.effectiveTime)) revisions++;
+    }
+    for (const code of Object.keys(f.sources ?? {})) expect(Object.hasOwn(f.codes ?? {}, code), `Orphan label for ${id} / ${code}`);
+  }
+  const ambiguous = [...codes].filter(code => catalog.conflicts?.concepts[code]).sort();
+  expect(isDeepStrictEqual(ambiguous, row.ambiguousCodes ?? []), `Conflicts missing for ${id}`);
+}
+const conflicts = index.conflicts();
+expect(isDeepStrictEqual(conflicts, catalog.conflicts), 'Catalog conflict metadata mismatch');
+expect(isDeepStrictEqual(conflicts, readJson(join(DIST, 'ndcConflicts.json'))), 'Bundled conflict file mismatch');
+expect(index.codes.size > 100000, `Only ${index.codes.size} product codes in index`);
+expect(links > 0 && revisions / links > 0.99, 'Revision evidence below 99% of product/formulation pairs');
+const pendingCodes = new Map(index.codes);
+for (const file of readdirSync(join(DIST, 'ndc')).filter(name => name.endsWith('.json'))) {
+  const group = readJson<Record<string,string>>(join(DIST, 'ndc', file));
+  for (const [suffix, id] of Object.entries(group)) {
+    const code = file.slice(0, -5) + '-' + suffix;
+    expect(pendingCodes.get(code) === id, `Index mismatch for ${code}`);
+    pendingCodes.delete(code);
+  }
+}
+expect(pendingCodes.size === 0, `Index missing ${pendingCodes.size} products`);
+console.log(`${index.codes.size} codes, ${links} product/formulation pairs, ${revisions} with revision evidence`);
+
 if (problems.length) {
-  console.error(`❌ Index check failed:\n- ${problems.join('\n- ')}`);
+  console.error(`❌ Index check failed:\n- ${problems.slice(0, 20).join('\n- ')}`);
   process.exit(1);
 }
 console.log(`✅ Index check passed: ${catalog.drugs.length} drugs, ${strengths} strengths.`);

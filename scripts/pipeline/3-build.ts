@@ -10,7 +10,7 @@
 import { gzipSync } from 'node:zlib';
 import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { shardFromLabels, type CatalogDrug, type DrugCatalog } from '../../src/core/shard';
+import { ProductIndex, shardFromLabels, type CatalogDrug, type DrugCatalog, type DrugShard } from '../../src/core/shard';
 import { loadLabel } from './1-labels';
 import { DIST, MAPPING_JSON, progress, readJson, RXNORM_JSON, writeJson, type MappingFile, type RxnormFile } from './common';
 
@@ -51,10 +51,12 @@ function autoInjectorLabel(name: string, brandByNda: Map<string, string>): strin
 }
 
 function main() {
+  const builtAt = new Date().toISOString().slice(0, 10);
   const mapping = readJson<MappingFile>(MAPPING_JSON);
   const rxnorm = readJson<RxnormFile>(RXNORM_JSON);
   rmSync(join(DIST, 'shards'), { recursive: true, force: true });
   rmSync(join(DIST, 'ndc'), { recursive: true, force: true });
+  const products = new ProductIndex();
   const ndcIndex = new Map<string, Record<string, string>>(); // labeler code → product code → rxcui
 
   // Brand for each FDA application number, e.g. NDA019430 → EpiPen.
@@ -87,14 +89,8 @@ function main() {
       return;
     }
 
-    for (const f of shard.formulations) {
-      for (const code of Object.keys(f.codes ?? {})) {
-        const [labeler, product] = code.split('-');
-        const entry = ndcIndex.get(labeler) ?? {};
-        entry[product] = rxcui;
-        ndcIndex.set(labeler, entry);
-      }
-    }
+    shard.builtAt = builtAt; // Pin the entire snapshot even if the build crosses midnight UTC.
+    products.add(shard);
 
     const file = join(DIST, 'shards', `${rxcui}.json`);
     writeJson(file, shard);
@@ -122,18 +118,42 @@ function main() {
     d.brands.sort();
     d.strengths.sort((a, b) => formRank(a.name) - formRank(b.name) || a.name.localeCompare(b.name, undefined, { numeric: true }));
   }
+  for (const [code, id] of products.codes) {
+    const [labeler, product] = code.split('-');
+    const entry = ndcIndex.get(labeler) ?? {};
+    entry[product] = id;
+    ndcIndex.set(labeler, entry);
+  }
+  const conflicts = products.conflicts();
+  // Embed cross-concept conflicts too, so a new shard remains conservative
+  // even when a device still has the previous catalog or lookup table.
+  for (const id of conflicts.affected) {
+    const file = join(DIST, 'shards', `${id}.json`);
+    const shard = readJson<DrugShard>(file);
+    const codes = new Set(shard.formulations.flatMap(f => Object.keys(f.codes ?? {})));
+    const ambiguousCodes = [...codes].filter(c => products.codes.get(c) === 'ambiguous').sort();
+    if (!ambiguousCodes.length) continue;
+    const before = readFileSync(file);
+    writeJson(file, { ...shard, ambiguousCodes });
+    const after = readFileSync(file);
+    totalBytes += after.length - before.length;
+    totalGz += gzipSync(after).length - gzipSync(before).length;
+  }
+  writeJson(join(DIST, 'ndcConflicts.json'), conflicts);
   let ndcCodes = 0;
   for (const [labeler, entry] of ndcIndex) {
     writeJson(join(DIST, 'ndc', `${labeler}.json`), entry);
     ndcCodes += Object.keys(entry).length;
   }
 
-  const catalog: DrugCatalog = { v: 1, builtAt: new Date().toISOString().slice(0, 10), drugs };
+  const catalog: DrugCatalog = { v: 1, builtAt, drugs, conflicts };
   writeJson(join(DIST, 'catalog.json'), catalog);
   const catalogBytes = readFileSync(join(DIST, 'catalog.json'));
 
   const stats = {
     builtAt: catalog.builtAt,
+    mappingDate: mapping.builtAt,
+    rxnormDate: rxnorm.builtAt,
     drugs: drugs.length,
     strengths: written,
     strengthsWithoutLabels: noLabels,
@@ -141,6 +161,8 @@ function main() {
     shardsGzippedMB: +(totalGz / 1e6).toFixed(1),
     ndcLabelers: ndcIndex.size,
     ndcCodes,
+    multiConceptCodes: Object.keys(conflicts.concepts).length,
+    multiFormulationCodes: conflicts.repeated.length,
     catalogKB: Math.round(catalogBytes.length / 1024),
     catalogGzippedKB: Math.round(gzipSync(catalogBytes).length / 1024),
   };

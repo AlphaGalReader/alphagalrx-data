@@ -106,7 +106,7 @@ function processBulkFile(name: string, wanted: Set<string>) {
  * built) are fetched one by one from the DailyMed API, slowly enough to stay
  * under its rate limit, pausing when it asks (HTTP 429 + Retry-After).
  */
-async function fillMissing(wanted: Set<string>, versions: Record<string, string>) {
+async function fillMissing(wanted: Set<string>) {
   const missing = [...wanted].filter((s) => !existsSync(labelFile(s)));
   console.log(`🧩 Fetching ${missing.length} labels missing from the bulk files…`);
   const started = Date.now();
@@ -120,7 +120,16 @@ async function fillMissing(wanted: Set<string>, versions: Record<string, string>
       }
       if (res?.ok) {
         const xml = await res.text();
-        writeJson(labelFile(setid), { ...parseSpl(xml, { setid, title: '', publishedDate: '' }), version: versions[setid] } satisfies StoredLabel);
+        // The mapping and the label can change independently. Attribute only
+        // the version we actually read from the matching DailyMed document.
+        const doc = xml.split(/<component\b/, 1)[0];
+        const actual = doc.match(/<setId\b[^>]*\broot="([^"]+)"/)?.[1];
+        const parsed = parseSpl(xml, { setid, title: '', publishedDate: '' });
+        if (actual?.toLowerCase() !== setid.toLowerCase() || !parsed.version || !parsed.products.length) {
+          failed++;
+        } else {
+          writeJson(labelFile(setid), { ...parsed, version: parsed.version } satisfies StoredLabel);
+        }
       } else {
         failed++;
       }
@@ -165,7 +174,7 @@ async function main() {
     writeFileSync(STATE, JSON.stringify(state, null, 2));
   }
 
-  await fillMissing(wanted, mapping.setVersions);
+  await fillMissing(wanted);
 
   const missing = [...wanted].filter((s) => !existsSync(labelFile(s)));
   writeFileSync(join(DATA, 'labels-missing.txt'), missing.join('\n'));

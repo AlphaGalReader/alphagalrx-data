@@ -135,6 +135,8 @@ export function parseSpl(xml: string, meta: { setid: string; title: string; publ
 
   return {
     setid: meta.setid,
+    version: xml.split(/<component\b/, 1)[0].match(/<versionNumber\b[^>]*\bvalue="(\d+)"/)?.[1],
+    effectiveTime: xml.split(/<component\b/, 1)[0].match(/<effectiveTime\b[^>]*\bvalue="(\d{8})/)?.[1],
     title: meta.title,
     publishedDate: meta.publishedDate,
     labeler: labelerMatch ? decode(labelerMatch[1]) : '',
