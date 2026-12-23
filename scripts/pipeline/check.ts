@@ -8,7 +8,10 @@ import { ProductIndex } from '../../src/core/shard';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DrugCatalog, DrugShard } from '../../src/core/shard';
-import { DIST, readJson } from './common';
+import { DIST as defaultDir, readJson } from './common';
+import { monitored } from './reconcile';
+const DIST = process.argv[2] || defaultDir;
+const pendingLabels = new Set(monitored.flatMap(m=>m.codes.map(c=>m.id+'/'+c)));
 
 const problems: string[] = [];
 const expect = (ok: boolean, message: string) => {
@@ -65,6 +68,9 @@ for (const strength of catalog.drugs.flatMap(d => d.strengths)) {
         `Missing label evidence for ${id} / ${code}`);
       expect(sources.some(s => s.labeler === f.codes?.[code]), `Unattributed labeler for ${id} / ${code}`);
       expect(sources.every(s => !s.version || /^\d+$/.test(s.version)), `Malformed label version for ${id} / ${code}`);
+      for(const source of sources) {
+        if (source.version && f.ingredients.some(i=>i.role==='active')) pendingLabels.delete(source.setid+'/'+code);
+      }
       links++;
       if (sources.some(s => s.version || s.effectiveTime)) revisions++;
     }
@@ -72,6 +78,13 @@ for (const strength of catalog.drugs.flatMap(d => d.strengths)) {
   }
   const ambiguous = [...codes].filter(code => catalog.conflicts?.concepts[code]).sort();
   expect(isDeepStrictEqual(ambiguous, row.ambiguousCodes ?? []), `Conflicts missing for ${id}`);
+}
+for (const key of pendingLabels) problems.push('Monitored label or product missing '+key);
+for (const [code, id] of [['61269-0509','966527'],['61269-0518','966522']]) {
+  expect(index.codes.get(code)===id, 'Incorrect Pulmicort strength '+code);
+  const form = shard(id)?.formulations.find(f=>f.codes?.[code] !== undefined);
+  expect(!!form && form.ingredients.some(i=>i.role==='active' && i.name==='BUDESONIDE') &&
+    form.ingredients.some(i=>i.role==='inactive' && /^LACTOSE\b/.test(i.name)), 'Pulmicort ingredients need review '+code);
 }
 const conflicts = index.conflicts();
 expect(isDeepStrictEqual(conflicts, catalog.conflicts), 'Catalog conflict metadata mismatch');

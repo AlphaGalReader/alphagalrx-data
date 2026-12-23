@@ -6,8 +6,8 @@
     "labels": "tsx scripts/pipeline/1-labels.ts",
     "labels:update": "tsx scripts/pipeline/1-labels.ts --update",
     "rxnorm": "tsx scripts/pipeline/2-rxnorm.ts",
-    "build": "tsx scripts/pipeline/3-build.ts",
-    "check": "tsx scripts/pipeline/check.ts",
+    "build": "tsx scripts/pipeline/3-build.ts && tsx scripts/pipeline/reconcile.ts",
+    "check": "tsx scripts/pipeline/reconcileTest.ts && tsx scripts/pipeline/check.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
